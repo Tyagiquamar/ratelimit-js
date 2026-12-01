@@ -67,8 +67,81 @@ describe("cachedFixedWindow boundary", () => {
       // One-off identifiers from past windows are also evicted once a new window starts.
       now += 1000;
       used = 0;
-      await r.limit("one-off-latest");
+      const recreatedLimiter = new RegionRatelimit({
+        prefix: crypto.randomUUID(),
+        redis: { evalsha, eval: evalsha } as never,
+        limiter: RegionRatelimit.cachedFixedWindow(10, "1 s"),
+        ephemeralCache: cache,
+        analytics: false,
+      });
+      await recreatedLimiter.limit("one-off-latest");
       expect(cache.size).toBe(1);
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
+  test("does not cache a Redis response after its window has expired", async () => {
+    const originalNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+
+    try {
+      const finishRequests: Array<(value: number) => void> = [];
+      const evalsha = async () =>
+        new Promise<number>((resolve) => {
+          finishRequests.push(resolve);
+        });
+      const cache = new Map<string, number>();
+      const r = new RegionRatelimit({
+        prefix: crypto.randomUUID(),
+        redis: { evalsha, eval: evalsha } as never,
+        limiter: RegionRatelimit.cachedFixedWindow(10, "1 s"),
+        ephemeralCache: cache,
+        analytics: false,
+      });
+
+      const oldWindowRequest = r.limit("old-window-id");
+      now += 1000;
+      const currentWindowRequest = r.limit("current-window-id");
+      finishRequests[0](1);
+      await oldWindowRequest;
+      finishRequests[1](1);
+      await currentWindowRequest;
+
+      expect(cache.size).toBe(1);
+      expect([...cache.keys()][0]).toContain("current-window-id");
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
+  test("keeps live entries when shared cache uses different window sizes", async () => {
+    const originalNow = Date.now;
+    const now = 1_700_000_000_000;
+    Date.now = () => now;
+
+    try {
+      const cache = new Map<string, number>();
+      const evalsha = async () => 1;
+      const hourly = new RegionRatelimit({
+        prefix: crypto.randomUUID(),
+        redis: { evalsha, eval: evalsha } as never,
+        limiter: RegionRatelimit.cachedFixedWindow(10, "1 h"),
+        ephemeralCache: cache,
+        analytics: false,
+      });
+      const perSecond = new RegionRatelimit({
+        prefix: crypto.randomUUID(),
+        redis: { evalsha, eval: evalsha } as never,
+        limiter: RegionRatelimit.cachedFixedWindow(10, "1 s"),
+        ephemeralCache: cache,
+        analytics: false,
+      });
+
+      await hourly.limit("hourly-id");
+      await perSecond.limit("second-id");
+      expect(cache.size).toBe(2);
     } finally {
       Date.now = originalNow;
     }
