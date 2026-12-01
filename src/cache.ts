@@ -1,5 +1,7 @@
 import type { EphemeralCache } from "./types";
 
+const sharedMetadata = new WeakMap<Map<string, number>, Map<symbol, unknown>>();
+
 export class Cache implements EphemeralCache {
   /**
    * Stores identifier -> reset (in milliseconds)
@@ -8,6 +10,17 @@ export class Cache implements EphemeralCache {
 
   constructor(cache: Map<string, number>) {
     this.cache = cache;
+    if (!sharedMetadata.has(cache)) {
+      sharedMetadata.set(cache, new Map());
+    }
+  }
+
+  public getMetadata<T>(key: symbol, create: () => T): T {
+    const metadata = sharedMetadata.get(this.cache)!;
+    if (!metadata.has(key)) {
+      metadata.set(key, create());
+    }
+    return metadata.get(key) as T;
   }
 
   public isBlocked(identifier: string): { blocked: boolean; reset: number } {

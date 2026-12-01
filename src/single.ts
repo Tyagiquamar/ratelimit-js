@@ -6,6 +6,7 @@ import { RESET_SCRIPT, SCRIPTS } from "./lua-scripts/hash";
 import { tokenBucketIdentifierNotFound } from "./lua-scripts/single";
 import { DEFAULT_PREFIX, DYNAMIC_LIMIT_KEY_SUFFIX } from "./constants";
 
+import { Cache } from "./cache";
 import { Ratelimit } from "./ratelimit";
 import { addTelemetry } from "./telemetry";
 import type { Algorithm, EphemeralCache, RegionContext } from "./types";
@@ -13,6 +14,7 @@ import type { Redis as RedisCore } from "./types";
 
 // Fix for https://github.com/upstash/ratelimit-js/issues/125
 type Redis = Pick<RedisCore, "evalsha" | "get" | "set">
+const CACHED_FIXED_WINDOW_BUCKETS = Symbol("cachedFixedWindowBuckets");
 
 export type RegionRatelimitConfig = {
   /**
@@ -568,33 +570,38 @@ export class RegionRatelimit extends Ratelimit<RegionContext> {
     window: Duration,
   ): Algorithm<RegionContext> {
     const windowDuration = ms(window);
-    const cacheBuckets = new WeakMap<EphemeralCache, Map<number, Set<string>>>();
+    const customCacheBuckets = new WeakMap<EphemeralCache, Map<number, Set<string>>>();
 
-    const evictExpiredBuckets = (cache: EphemeralCache, currentBucket: number): void => {
-      const buckets = cacheBuckets.get(cache);
-      if (!buckets) {
-        return;
+    const getCacheBuckets = (cache: EphemeralCache): Map<number, Set<string>> => {
+      if (cache instanceof Cache) {
+        return cache.getMetadata(CACHED_FIXED_WINDOW_BUCKETS, () => new Map());
       }
-      for (const [b, keys] of buckets) {
-        if (b < currentBucket) {
+      let buckets = customCacheBuckets.get(cache);
+      if (!buckets) {
+        buckets = new Map();
+        customCacheBuckets.set(cache, buckets);
+      }
+      return buckets;
+    };
+
+    const evictExpiredBuckets = (cache: EphemeralCache, currentTime: number): void => {
+      const buckets = getCacheBuckets(cache);
+      for (const [reset, keys] of buckets) {
+        if (reset <= currentTime) {
           for (const oldKey of keys) {
             cache.pop(oldKey);
           }
-          buckets.delete(b);
+          buckets.delete(reset);
         }
       }
     };
 
-    const trackKey = (cache: EphemeralCache, bucket: number, key: string): void => {
-      let buckets = cacheBuckets.get(cache);
-      if (!buckets) {
-        buckets = new Map();
-        cacheBuckets.set(cache, buckets);
-      }
-      let keys = buckets.get(bucket);
+    const trackKey = (cache: EphemeralCache, reset: number, key: string): void => {
+      const buckets = getCacheBuckets(cache);
+      let keys = buckets.get(reset);
       if (!keys) {
         keys = new Set();
-        buckets.set(bucket, keys);
+        buckets.set(reset, keys);
       }
       keys.add(key);
     };
@@ -612,10 +619,11 @@ export class RegionRatelimit extends Ratelimit<RegionContext> {
             );
           }
 
-          const bucket = Math.floor(Date.now() / windowDuration);
-          evictExpiredBuckets(ctx.cache, bucket);
-          const key = [identifier, bucket].join(":");
+          const now = Date.now();
+          const bucket = Math.floor(now / windowDuration);
           const reset = (bucket + 1) * windowDuration;
+          evictExpiredBuckets(ctx.cache, now);
+          const key = [identifier, bucket].join(":");
           const incrementBy = rate ?? 1;
 
           const hit = typeof ctx.cache.get(key) === "number";
@@ -648,8 +656,13 @@ export class RegionRatelimit extends Ratelimit<RegionContext> {
             [key],
             [windowDuration, incrementBy]
           ) as number;
-          ctx.cache.set(key, usedTokensAfterUpdate);
-          trackKey(ctx.cache, bucket, key);
+          // The Redis request can finish after this fixed window has expired. Do
+          // not leave that old bucket in the local cache after a newer request
+          // has already had a chance to evict it.
+          if (Math.floor(Date.now() / windowDuration) === bucket) {
+            ctx.cache.set(key, usedTokensAfterUpdate);
+            trackKey(ctx.cache, reset, key);
+          }
           const remaining = tokens - usedTokensAfterUpdate;
 
           return {
@@ -665,8 +678,9 @@ export class RegionRatelimit extends Ratelimit<RegionContext> {
             throw new Error("This algorithm requires a cache");
           }
 
-          const bucket = Math.floor(Date.now() / windowDuration);
-          evictExpiredBuckets(ctx.cache, bucket);
+          const now = Date.now();
+          const bucket = Math.floor(now / windowDuration);
+          evictExpiredBuckets(ctx.cache, now);
           const key = [identifier, bucket].join(":");
 
           const hit = typeof ctx.cache.get(key) === "number";
@@ -697,11 +711,13 @@ export class RegionRatelimit extends Ratelimit<RegionContext> {
             throw new Error("This algorithm requires a cache");
           }
 
-          const bucket = Math.floor(Date.now() / windowDuration);
-          evictExpiredBuckets(ctx.cache, bucket);
+          const now = Date.now();
+          const bucket = Math.floor(now / windowDuration);
+          const reset = (bucket + 1) * windowDuration;
+          evictExpiredBuckets(ctx.cache, now);
           const key = [identifier, bucket].join(":");
           ctx.cache.pop(key);
-          cacheBuckets.get(ctx.cache)?.get(bucket)?.delete(key);
+          getCacheBuckets(ctx.cache).get(reset)?.delete(key);
 
           const pattern = [escapePattern(identifier), "*"].join(":");
           const start = `${identifier}:`;
